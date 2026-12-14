@@ -16,9 +16,6 @@ logger = get_logger(__name__)
 
 router = APIRouter()
 
-# In-memory store of the uploaded document metadata, keyed by document_id.
-_uploaded_documents: dict[str, DocumentInfo] = {}
-
 
 @router.post(
     "/documents",
@@ -50,7 +47,14 @@ async def upload_document(
         HTTPException: 409 if a document with the same filename already exists.
     """
 
-    suffix = Path(file.filename or "").suffix.lower()
+    filename = Path(file.filename or "").name
+    if not filename or filename in {".", ".."}:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid filename.",
+        )
+
+    suffix = Path(filename).suffix.lower()
     if suffix not in settings.ALLOWED_UPLOAD_EXTENSIONS:
         raise HTTPException(
             status_code=400,
@@ -58,16 +62,16 @@ async def upload_document(
         )
 
     registry = DocumentRegistry(session)
-    existing = registry.get_by_filename(file.filename or "")
+    existing = registry.get_by_filename(filename)
     if existing is not None:
         raise HTTPException(
             status_code=409,
-            detail=f"Document '{file.filename}' already exists.",
+            detail=f"Document '{filename}' already exists.",
         )
 
     dest_dir = settings.DOCS_PATH
     dest_dir.mkdir(parents=True, exist_ok=True)
-    file_path = dest_dir / file.filename
+    file_path = dest_dir / filename
     document_id = generate_id(str(file_path))
 
     content = await file.read()
@@ -88,8 +92,7 @@ async def upload_document(
         if not loaded_docs:
             raise HTTPException(
                 status_code=400,
-                detail=f"Failed to load document '{file.filename}'. The file may be corrupted or in an"
-                f" unsupported format.",
+                detail=f"Failed to load document '{filename}'. The file may be corrupted or in an unsupported format.",
             )
 
         # Extract the loaded document (should be exactly one)
@@ -98,14 +101,14 @@ async def upload_document(
 
     except Exception as exc:
         logger.warning(
-            f"Failed to load uploaded file '{file.filename}': {exc}",
+            f"Failed to load uploaded file '{filename}': {exc}",
         )
         # Clean up the saved file on error
         if file_path.exists():
             file_path.unlink()
         raise HTTPException(
             status_code=400,
-            detail=f"Failed to process document '{file.filename}': {str(exc)}",
+            detail=f"Failed to process document '{filename}': {str(exc)}",
         )
 
     version_hash = generate_id(page_content)
@@ -115,21 +118,12 @@ async def upload_document(
         {
             "source": str(file_path),
             "document_id": document_id,
-            "filename": file.filename,
+            "filename": filename,
             "content_type": file.content_type,
             "size": len(content),
             "version_hash": version_hash,
         }
     )
-
-    # Store the document metadata in the in-memory registry for listing purposes
-    doc_info = DocumentInfo(
-        document_id=document_id,
-        filename=file.filename or document_id,
-        size=len(content),
-        content_type=file.content_type or "application/octet-stream",
-    )
-    _uploaded_documents[document_id] = doc_info
 
     # Split the document into chunks for vector indexing
     chunks = split_chunks([document], chunk_size=settings.CHUNK_SIZE, chunk_overlap=settings.CHUNK_OVERLAP)
@@ -148,7 +142,7 @@ async def upload_document(
     registry.upsert(
         document_id,
         source=str(file_path),
-        filename=file.filename or document_id,
+        filename=filename,
         size=len(content),
         content_type=file.content_type or "application/octet-stream",
         version_hash=version_hash,
@@ -157,7 +151,7 @@ async def upload_document(
 
     logger.info("Memory Index has been updated successfully!")
 
-    return DocumentUploadResponse(document_id=document_id, filename=file.filename or document_id)
+    return DocumentUploadResponse(document_id=document_id, filename=filename)
 
 
 @router.get("/documents", response_model=DocumentListResponse)
@@ -168,7 +162,18 @@ async def list_documents(session: SessionDep):
     Returns:
         DocumentListResponse containing a list of all document metadata.
     """
-    return DocumentListResponse(documents=list(_uploaded_documents.values()))
+    registry = DocumentRegistry(session)
+    documents = [
+        DocumentInfo(
+            document_id=record.document_id,
+            filename=record.filename,
+            size=record.size,
+            content_type=record.content_type or "application/octet-stream",
+            version_hash=record.version_hash,
+        )
+        for record in registry.get_all()
+    ]
+    return DocumentListResponse(documents=documents)
 
 
 @router.delete(
@@ -200,6 +205,8 @@ async def delete_document(document_id: str, index: VectorDatabaseDep, session: S
     index.delete_chunks_by_document_id(document_id, chunk_ids=entry.chunk_ids or None)
     registry.remove(document_id)
 
-    file_path = settings.DOCS_PATH / entry.filename
-    if file_path.exists():
-        file_path.unlink()
+    safe_name = Path(entry.filename).name
+    if safe_name and safe_name not in {".", ".."}:
+        file_path = settings.DOCS_PATH / safe_name
+        if file_path.is_file():
+            file_path.unlink()
